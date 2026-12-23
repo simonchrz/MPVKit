@@ -13,6 +13,7 @@
 #include <math.h>
 
 #include <pthread.h>
+#include <stdatomic.h>
 #include <CoreVideo/CoreVideo.h>
 
 #include "render_mtl.h"   // öffentliche kuckuck_hybrid_*-Deklarationen
@@ -274,18 +275,31 @@ int kuckuck_hybrid_render(void *ctx, void *cv_pixbuf, void *target_texture)
     return kuckuck_hybrid_render_async(ctx, cv_pixbuf, target_texture, NULL, NULL);
 }
 
+// Kernel vorkompilieren. Die Sperren nur für das Anlegen der globalen Kontexte, NICHT für
+// das Kompilieren (2026-12-23, s. kk_gpu_prewarm): kalt dauert das Sekunden, und solange
+// standen erstes Bild und kuckuck_hybrid_setenv (Main-Thread).
+// Läuft schon ein Prewarm (App-Start), kehrt ein zweiter (Player-Anhängen, renderQueue)
+// sofort zurück — sonst wartete das erste Bild hinter ihm auf ALLE Kernel statt nur auf
+// die eigenen.
 void kuckuck_hybrid_prewarm(void *ctx)
 {
-    extern void kk_gpu_prewarm(void *metal_device);
+    extern kk_gpu *kk_gpu_prewarm_beginn(void *metal_device);
+    extern void kk_gpu_prewarm(kk_gpu *g);
+    extern kk_gpu *kk_gpu_deblock_prewarm_beginn(void *metal_device);
+    extern void kk_gpu_deblock_prewarm(kk_gpu *g);
+    static atomic_flag laeuft = ATOMIC_FLAG_INIT;
     struct hybrid_priv *p = ctx;
     if (!p) return;
-    pthread_mutex_lock(&g_render_lock);   // PSO-Cache (NSMutableDictionary) ist nicht threadsicher
-    kk_gpu_prewarm(p->device);
+    if (atomic_flag_test_and_set(&laeuft)) return;
+    pthread_mutex_lock(&g_render_lock);
+    kk_gpu *g = kk_gpu_prewarm_beginn(p->device);
     pthread_mutex_unlock(&g_render_lock);
-    extern void kk_gpu_deblock_prewarm(void *metal_device);
+    kk_gpu_prewarm(g);
     pthread_mutex_lock(&g_dbl_lock);
-    kk_gpu_deblock_prewarm(p->device);
+    kk_gpu *d = kk_gpu_deblock_prewarm_beginn(p->device);
     pthread_mutex_unlock(&g_dbl_lock);
+    kk_gpu_deblock_prewarm(d);
+    atomic_flag_clear(&laeuft);
 }
 
 // Render-Env setzen/löschen UNTER der Render-Sperre. Die Frame-Pfade lesen getenv

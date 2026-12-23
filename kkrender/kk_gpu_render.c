@@ -720,11 +720,12 @@ bool kk_gpu_render(void *metal_device, void *cv_pixbuf, void *target_texture,
     if (W != c_W || H != c_H || OW != c_OW || OH != c_OH) {
         kk_tex_destroy(g,&c_dec); kk_tex_destroy(g,&c_deb); kk_tex_destroy(g,&c_lin);
         kk_tex_destroy(g,&c_tmpx); kk_tex_destroy(g,&c_liny); kk_tex_destroy(g,&c_out);
-        // Nur die Stufen JEDES Pfads eifrig; c_dec/c_deb/c_liny/c_out entstehen lazy am Ort
-        // ihrer Nutzung (KK_NEED). Im HD-Light-Pfad (iPhone 1440p) lagen sonst ~90 MB tote
-        // Texturen je Kontext (Sweep 2026-11-07), beim Folgenwechsel zweimal.
-        c_lin  = kk_tex_create(g, W,  H,  KK_FMT_RGBA16F, KK_TEX_SAMPLE|KK_TEX_STORAGE, NULL);
-        c_tmpx = kk_tex_create(g, OW, H,  KK_FMT_RGBA16F, KK_TEX_SAMPLE|KK_TEX_STORAGE, NULL);
+        // Nur der CAS-Eingang entsteht eifrig; alle anderen Stufen lazy am Ort ihrer Nutzung
+        // (KK_NEED). c_lin/c_tmpx seit 2026-12-23: im 1:1-Pfad (Ziel-Deckel, A16-iPads)
+        // schreibt DECLIN_SRGB direkt nach c_srgb, die beiden lagen mit 2 × 15,8 MiB
+        // (1080p) ungenutzt da; im EWA-Pfad war c_tmpx immer tot. Vor dem
+        // Umstieg auf lazy (2026-11-07) lagen im HD-Light-Pfad (iPhone 1440p) ~90 MB tote
+        // Texturen je Kontext, beim Folgenwechsel zweimal.
         // CNN-Zwischenstufen (2×-Größen) nur noch freigeben — angelegt werden sie erst
         // im CNN-Zweig (kk_cnn_zwischen). Vorher entstanden sie bei JEDEM Größenwechsel
         // (ABR, Drehung), auch ohne Anime4K/ArtCNN: ~120–280 MB Spitze auf A16.
@@ -741,10 +742,9 @@ bool kk_gpu_render(void *metal_device, void *cv_pixbuf, void *target_texture,
         // Maße nur bei vollständigem Erfolg merken: sonst hielt ein einziger Alloc-Fehler
         // (Speicherdruck) den Renderer bis zum nächsten Größenwechsel fest — jedes Bild
         // brach ab, das Bild stand (Selbstsperre). Mit 0 versucht das nächste Bild neu.
-        bool ok = c_lin && c_tmpx && c_srgb;
-        if (ok) { c_W=W; c_H=H; c_OW=OW; c_OH=OH; } else { c_W=c_H=c_OW=c_OH=0; }
+        if (c_srgb) { c_W=W; c_H=H; c_OW=OW; c_OH=OH; } else { c_W=c_H=c_OW=c_OH=0; }
     }
-    if (!c_lin || !c_tmpx || !c_srgb) {
+    if (!c_srgb) {
         kk_tex_destroy(g,&luma); kk_tex_destroy(g,&chroma); kk_tex_destroy(g,&tgt); return false;
     }
     // Lazy-Zwischentextur; scheitert die Anlage (Speicherdruck), bricht das Bild sauber ab.
@@ -814,7 +814,7 @@ bool kk_gpu_render(void *metal_device, void *cv_pixbuf, void *target_texture,
     }
     // Deband+LIN fusioniert im HD-Light (s. DEBANDLIN); A/B: KUCKUCK_KK_DBLIN=0 → getrennt.
     const char *dblEnv = getenv("KUCKUCK_KK_DBLIN");
-    bool dbLinFusion = debandAn && hdLight && !cnnPath && c_tmpx && !(dblEnv && dblEnv[0]=='0');
+    bool dbLinFusion = debandAn && hdLight && !cnnPath && !(dblEnv && dblEnv[0]=='0');
     if (debandAn && !dbLinFusion) {
         KK_NEED(c_deb, W, H, KK_FMT_RGBA16F);
         kk_compute_args dba = { .out=c_deb, .in={c_dec}, .n_in=1, .linear={true}, .uniforms=&db, .uniforms_size=sizeof db };
@@ -917,7 +917,7 @@ bool kk_gpu_render(void *metal_device, void *cv_pixbuf, void *target_texture,
     bool cas = glsl && strcasestr(glsl, "cas") && c_srgb;
     kk_tex *dout = cas ? c_srgb : fin;
 
-    if (hdLight && c_tmpx) {
+    if (hdLight) {
         // HD-Light (renderpl.75). Zwei Hebel aus dem kk_gpu-Sweep 2026-09-25:
         //  P1: Skaliert eine Achse nicht (VT-SR mit Ziel-Deckel: 1280×704 → 1280×704),
         //      entfällt ihr Lanczos-Pass — der lief bisher als reine Identität
@@ -938,6 +938,7 @@ bool kk_gpu_render(void *metal_device, void *cv_pixbuf, void *target_texture,
             memcpy(DL2.d, D.m, sizeof DL2.d); DL2.a = L.a; DL2.b = L.b; memcpy(DL2.m, L.m, sizeof DL2.m);
             DL2.o = L.o; DL2.co[0] = D.co[0]; DL2.co[1] = D.co[1];
             kk_tex *chh = l3 ? kk_chroma_h(g, chroma, &c_chh, W, D.co[0]) : NULL;
+            if (!declinSrgb) KK_NEED(c_lin, W, H, KK_FMT_RGBA16F);
             cur = declinSrgb ? c_srgb : c_lin;
             kk_compute_args la0 = { .out=cur, .in={luma, chh ? chh : chroma}, .n_in=2, .linear={false,true}, .uniforms=&DL2, .uniforms_size=sizeof DL2 };
             const char *k = chh ? (declinSrgb ? DECLIN_L3_SRGB_MSL : DECLIN_L3_MSL)
@@ -948,10 +949,12 @@ bool kk_gpu_render(void *metal_device, void *cv_pixbuf, void *target_texture,
             DBL.radius = db.radius; DBL.threshold = db.threshold; DBL.grain = db.grain; DBL.iters = db.iters; DBL.index = db.index;
             DBL.a = L.a; DBL.b = L.b; memcpy(DBL.m, L.m, sizeof DBL.m); DBL.o = L.o;
             bool srgbDirekt = encFrueh && !sx && !sy;
+            if (!srgbDirekt) KK_NEED(c_lin, W, H, KK_FMT_RGBA16F);
             cur = srgbDirekt ? c_srgb : c_lin;
             kk_compute_args la0 = { .out=cur, .in={c_dec}, .n_in=1, .linear={true}, .uniforms=&DBL, .uniforms_size=sizeof DBL };
             kk_gpu_compute(g, srgbDirekt ? DEBANDLIN_SRGB_MSL : DEBANDLIN_MSL, "debandlin", &la0);
         } else {   // CNN-Pfad gescheitert oder Deblock aktiv -> c_dec/c_deb existiert
+            KK_NEED(c_lin, W, H, KK_FMT_RGBA16F);
             kk_compute_args la0 = { .out=c_lin, .in={src_lin}, .n_in=1, .uniforms=&L, .uniforms_size=sizeof L };
             kk_gpu_compute(g, LIN_MSL, "lin", &la0);
             cur = c_lin;
@@ -959,6 +962,7 @@ bool kk_gpu_render(void *metal_device, void *cv_pixbuf, void *target_texture,
         if (sx) {
             kk_lanczos_p px = kk_lanczos_params((float)OW/W, 0);
             bool letzter = encFrueh && !sy;          // X ist der letzte Scaler → gleich kodieren
+            if (!letzter) KK_NEED(c_tmpx, OW, H, KK_FMT_RGBA16F);
             kk_tex *ziel = letzter ? c_srgb : c_tmpx;   // !sy ⇒ H == OH, c_srgb passt
             kk_compute_args xa = { .out=ziel, .in={cur}, .n_in=1, .uniforms=&px, .uniforms_size=sizeof px };
             kk_gpu_compute(g, letzter ? LANCZOS_SRGB_MSL : LANCZOS_MSL, "lanczos", &xa);
@@ -990,6 +994,7 @@ bool kk_gpu_render(void *metal_device, void *cv_pixbuf, void *target_texture,
         // SD-Qualitätspfad: [Deband] -> LIN[+SIG fusioniert] -> EWA-lanczossharp ->
         // [Unsig+]Delin (= libplacebos pl_render_high_quality-Default).
         bool up = (OW > W);   // Sigmoid nur bei Upscale (wie libplacebo)
+        KK_NEED(c_lin, W, H, KK_FMT_RGBA16F);
         kk_compute_args la0 = { .out=c_lin, .in={src_lin}, .n_in=1, .uniforms=&L, .uniforms_size=sizeof L };
         kk_gpu_compute(g, up ? LINSIG_MSL : LIN_MSL, up ? "linsig" : "lin", &la0);
         struct { float scale; uint32_t lutn; float radius; float lut[64]; float scaleY; } ew;
@@ -1132,44 +1137,48 @@ void kk_gpu_release_all(void) {
 }
 
 // PSO-Prewarm (gegen Erst-Frame-Hitch): alle statischen Kernel einmal kompilieren
-// (nur Compile+Cache, kein Dispatch). Vom App-Attach auf der Render-Queue gerufen —
-// dieselbe Queue wie der erste Render → kein Race auf den PSO-Cache. CNN-Shader
-// kompilieren weiterhin lazy in ihrem gated Pfad (groß + selten).
-void kk_gpu_prewarm(void *metal_device) {
+// (nur Compile+Cache, kein Dispatch). CNN-Shader kompilieren weiterhin lazy in ihrem
+// gated Pfad (groß + selten).
+//
+// ⚠️ Zwei Schritte (2026-12-23): `_beginn` legt den globalen Kontext an und läuft unter
+// g_render_lock, `kk_gpu_prewarm` kompiliert OHNE Sperre. Vorher hielt der Aufrufer die
+// Render-Sperre über alle Kernel — kalt (nach Installation/Update, Metal hat noch nichts
+// auf der Platte) sind das Sekunden, in denen erstes Bild UND kuckuck_hybrid_setenv
+// (Main-Thread) standen. Der PSO-Cache hat dafür eine eigene Sperre (kk_gpu.m), g_kk
+// wird nie freigegeben.
+kk_gpu *kk_gpu_prewarm_beginn(void *metal_device) {
     if (!g_kk) g_kk = kk_gpu_create(metal_device);
-    if (!g_kk) return;
-    kk_gpu *g = g_kk;
-    kk_gpu_compile(g, DEC_MSL,    "dec");
-    kk_gpu_compile(g, DECLIN_MSL, "declin");
-    kk_gpu_compile(g, DECLIN_L3_MSL, "declin");
-    kk_gpu_compile(g, DECLIN_SRGB_MSL, "declin");
-    kk_gpu_compile(g, DECLIN_L3_SRGB_MSL, "declin");
-    kk_gpu_compile(g, LANCZOS_SRGB_MSL, "lanczos");
-    kk_gpu_compile(g, DEC_L3_MSL, "dec");
-    kk_gpu_compile(g, CHH_MSL, "chh");
-    kk_gpu_compile(g, DELINCAS_MSL, "delincas");
-    kk_gpu_compile(g, DELINCAS_D_MSL, "delincas");
-    kk_gpu_compile(g, DEBAND_MSL, "deband");
-    kk_gpu_compile(g, DEBANDLIN_MSL, "debandlin");
-    kk_gpu_compile(g, DEBANDLIN_SRGB_MSL, "debandlin");
-    kk_gpu_compile(g, DEBLOCK_MSL, "deblock");
-    kk_gpu_compile(g, LIN_MSL,    "lin");
-    kk_gpu_compile(g, LINSIG_MSL, "linsig");
-    kk_gpu_compile(g, LANCZOS_MSL,"lanczos");
-    kk_gpu_compile(g, DELIN_MSL,  "delin");
-    kk_gpu_compile(g, DELINU_MSL, "delinu");
-    kk_gpu_compile(g, CAS_MSL,    "cas");
-    kk_gpu_compile(g, DELIN_D_MSL,  "delin");
-    kk_gpu_compile(g, DELINU_D_MSL, "delinu");
-    kk_gpu_compile(g, CAS_D_MSL,    "cas");
-    kk_gpu_compile(g, EWA_MSL,    "ewa");
-    kk_gpu_compile(g, MKPQ_MSL,   "mk");
-    kk_gpu_compile(g, MKPQ_L3_MSL, "mk");
-    kk_gpu_compile(g, MKHLG_MSL, "mk");
-    kk_gpu_compile(g, MKHLG_L3_MSL, "mk");
-    kk_gpu_compile(g, CMHDR_MSL,  "cmh");
-    kk_gpu_compile(g, CAS_HDR_MSL, "cas");
-    kk_gpu_compile(g, LANCZOS_CMH_MSL, "lanczos");
+    return g_kk;
+}
+// Reihenfolge = Häufigkeit: HD-Sparpfad (Live, YouTube SDR), dann HDR, dann SD/EWA und
+// Messvarianten. Bilder, die währenddessen kommen, kompilieren ihre Kernel selbst.
+void kk_gpu_prewarm(kk_gpu *g) {
+    static const struct { const char *const *msl; const char *name; } kernel[] = {
+        // HD-Sparpfad SDR
+        { &DECLIN_MSL, "declin" },       { &LANCZOS_MSL, "lanczos" },
+        { &LANCZOS_SRGB_MSL, "lanczos" },{ &CAS_D_MSL, "cas" },
+        { &DECLIN_SRGB_MSL, "declin" },  { &DEC_MSL, "dec" },
+        { &DEBANDLIN_MSL, "debandlin" }, { &DEBANDLIN_SRGB_MSL, "debandlin" },
+        { &CHH_MSL, "chh" },             { &DECLIN_L3_MSL, "declin" },
+        { &DECLIN_L3_SRGB_MSL, "declin" },{ &DEC_L3_MSL, "dec" },
+        { &DELIN_D_MSL, "delin" },
+        // HDR
+        { &MKPQ_MSL, "mk" },             { &LANCZOS_CMH_MSL, "lanczos" },
+        { &CAS_HDR_MSL, "cas" },         { &MKPQ_L3_MSL, "mk" },
+        { &MKHLG_MSL, "mk" },            { &MKHLG_L3_MSL, "mk" },
+        // SD-Qualitätspfad
+        { &LINSIG_MSL, "linsig" },       { &EWA_MSL, "ewa" },
+        { &DELINU_D_MSL, "delinu" },     { &DELINU_MSL, "delinu" },
+        { &DEBAND_MSL, "deband" },       { &DEBLOCK_MSL, "deblock" },
+        { &LIN_MSL, "lin" },             { &DELIN_MSL, "delin" },
+        { &CMHDR_MSL, "cmh" },
+        // Ohne Dither / alte Kette (A/B)
+        { &CAS_MSL, "cas" },             { &DELINCAS_D_MSL, "delincas" },
+        { &DELINCAS_MSL, "delincas" },
+    };
+    if (!g) return;
+    for (size_t i = 0; i < sizeof kernel / sizeof kernel[0]; i++)
+        kk_gpu_compile(g, *kernel[i].msl, kernel[i].name);
 }
 
 
@@ -1234,10 +1243,14 @@ void kk_gpu_texcache_flush(void) { if (g_kk) kk_gpu_cache_flush(g_kk); }
 // Größe neu angelegten dblPool) — wurde bisher NIE geleert. Caller hält g_dbl_lock.
 void kk_gpu_deblock_flush(void) { if (g_dbl) kk_gpu_cache_flush(g_dbl); }
 // Deblock-Shader vorab kompilieren: sonst kompilierte das erste SD-Bild mit Deblock
-// synchron auf der srQueue (einmaliger Hänger je Prozess). Caller hält g_dbl_lock.
-void kk_gpu_deblock_prewarm(void *metal_device) {
+// synchron auf der srQueue (einmaliger Hänger je Prozess). Zwei Schritte wie oben:
+// `_beginn` unter g_dbl_lock, kompilieren ohne Sperre.
+kk_gpu *kk_gpu_deblock_prewarm_beginn(void *metal_device) {
     if (!g_dbl) g_dbl = kk_gpu_create(metal_device);
-    if (g_dbl) kk_gpu_compile(g_dbl, DEBLOCK_Y_MSL, "deblock_y");
+    return g_dbl;
+}
+void kk_gpu_deblock_prewarm(kk_gpu *g) {
+    if (g) kk_gpu_compile(g, DEBLOCK_Y_MSL, "deblock_y");
 }
 
 // Kontext-Satz der Zwischentexturen (s. kk_cache). Alle drei unter g_render_lock.

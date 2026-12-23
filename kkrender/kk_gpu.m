@@ -21,6 +21,7 @@ struct kk_gpu {
     id<MTLCommandBuffer> cb;        // aktueller (lazy), gebatcht bis finish
     id<MTLComputeCommandEncoder> enc;
     NSMutableDictionary<NSString *, id<MTLComputePipelineState>> *psoCache;
+    os_unfair_lock psoLock;   // nur um Nachschlagen/Eintragen, NIE um das Kompilieren
     id<MTLSamplerState> sampNearest, sampLinear;
     CVMetalTextureCacheRef texCache; // Decoder-Buffer-Wraps (Pool recycled → Cache-Hits statt Neu-Alloc/Frame)
 
@@ -102,6 +103,7 @@ kk_gpu *kk_gpu_create(void *mtl_device) {
         g->sampLinear = [g->dev newSamplerStateWithDescriptor:sd];
         CFRetain((__bridge CFTypeRef) g->sampLinear);
         CVMetalTextureCacheCreate(kCFAllocatorDefault, NULL, g->dev, NULL, &g->texCache);
+        g->psoLock = OS_UNFAIR_LOCK_INIT;
         g->cbLock = OS_UNFAIR_LOCK_INIT; g->cbBusyMin = 1e9;
         for (int i = 0; i < KK_TIMING_MAX; i++) g->tsMin[i] = 1e9;
         [g->dev sampleTimestamps:&g->skCpu0 gpuTimestamp:&g->skGpu0];
@@ -513,10 +515,15 @@ bool kk_tex_download(kk_gpu *g, kk_tex *t, void *dst) {
     return true;
 }
 
-// MSL -> MTLComputePipelineState, gecacht nach (source,entry).
+// MSL -> MTLComputePipelineState, gecacht nach (source,entry). Threadsicher: der Prewarm
+// kompiliert neben dem Rendern. Brauchen beide denselben Kernel gleichzeitig, kompiliert
+// ihn jeder selbst — bewusst kein Warten aufeinander: der Prewarm läuft mit niedriger
+// Priorität und kann im Hintergrund stehen bleiben (2026-11-17: 909 s), das Bild nicht.
 static id<MTLComputePipelineState> get_pso(struct kk_gpu *g, const char *src, const char *entry) {
     NSString *key = [NSString stringWithFormat:@"%s|%s", entry, src];
+    os_unfair_lock_lock(&g->psoLock);
     id<MTLComputePipelineState> pso = g->psoCache[key];
+    os_unfair_lock_unlock(&g->psoLock);
     if (pso) return pso;
     NSError *err = nil;
     id<MTLLibrary> lib = [g->dev newLibraryWithSource:[NSString stringWithUTF8String:src]
@@ -527,7 +534,9 @@ static id<MTLComputePipelineState> get_pso(struct kk_gpu *g, const char *src, co
     if (!fn) { fprintf(stderr, "[kk_gpu] entry '%s' not found\n", entry); return nil; }
     pso = [g->dev newComputePipelineStateWithFunction:fn error:&err];
     if (!pso) { fprintf(stderr, "[kk_gpu] PSO failed: %s\n", err.localizedDescription.UTF8String); return nil; }
+    os_unfair_lock_lock(&g->psoLock);
     g->psoCache[key] = pso;
+    os_unfair_lock_unlock(&g->psoLock);
     return pso;
 }
 

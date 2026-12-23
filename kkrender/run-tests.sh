@@ -26,7 +26,7 @@ RAHMEN=(-framework Metal -framework Foundation -framework CoreVideo -framework I
 
 alle=(kk_tg_test kk_decode_test kk_iosurface_test kk_scale_test kk_cnn_test
       kk_fusion_test kk_lut_test kk_ewa_test kk_hdr_test kk_rest_test kk_iq_test
-      kk_matrix_test)
+      kk_matrix_test kk_kontext_test)
 tests=("$@"); [ ${#tests[@]} -eq 0 ] && tests=("${alle[@]}")
 
 fehler=0
@@ -36,6 +36,8 @@ for t in "${tests[@]}"; do
   # dieser Prüfstände einen Doppelzeiger-Fehler verdeckt, der als Absturz endete.
   # kk_matrix_test prüft die Etikett-Auswertung in hybrid_render.c (braucht den Renderer mit).
   EXTRA=(); [ "$t" = kk_matrix_test ] && EXTRA=("$ROOT/hybrid_render.c" "$ROOT/kk_gpu_render.c")
+  # kk_kontext_test bindet kk_gpu_render.c selbst ein und braucht den echten Einstieg.
+  [ "$t" = kk_kontext_test ] && EXTRA=("$ROOT/hybrid_render.c")
   if ! "$CLANG" -fobjc-arc -O1 -Wall -isysroot "$SDK" -I"$ROOT" -I"$ROOT/include" \
         "$ROOT/$t.m" "${GEMEINSAM[@]}" ${EXTRA[@]+"${EXTRA[@]}"} "${RAHMEN[@]}" -o "$TMP/$t" 2>"$TMP/$t.build"; then
     printf '%-18s BAUT NICHT\n' "$t"; grep -E "error:|warning:" "$TMP/$t.build" | sed 's/^/    /' | head -4
